@@ -1,0 +1,345 @@
+/*'HOUSE' fixed*/
+
+
+;WITH
+-- 1) Latest commission
+LatestCommission AS (
+  SELECT
+    x.PlacementID,
+    x.ROLEX,
+    x.USERID
+  FROM (
+    SELECT
+      PLACEMENTID,
+      CASE 
+        WHEN ROLEX LIKE '%Rec%' OR ROLEX = 'Producer' THEN 'Recruiter' 
+        ELSE 'Sales' 
+      END AS ROLEX,
+      USERID,
+      ROW_NUMBER() OVER (
+        PARTITION BY PLACEMENTID,
+                     CASE 
+                       WHEN ROLEX LIKE '%Rec%' OR ROLEX = 'Producer' THEN 'Recruiter' 
+                       ELSE 'Sales' 
+                     END
+        ORDER BY DATELASTMODIFIED DESC
+      ) AS CommissionRank
+    FROM bullhornsqlserver.dbo.PLACEMENTCOMMISSION
+    WHERE DATEADDED >= '2023-01-01'
+  ) AS x
+  WHERE x.CommissionRank = 1
+),
+
+-- 2) Base placement with hierarchy + fall-back to 'House'
+x AS (
+  SELECT
+    ROW_NUMBER() OVER (
+      PARTITION BY p.ID, lc.ROLEX
+      ORDER BY p.DATEADDED DESC
+    ) AS PlacementRank,
+    p.ID                   AS PlacementID,
+    p.EMPLOYMENTTYPE       AS EMPLOYMENTTYPE,
+    c.ID                   AS CandidateID,
+    c.NAMEX                AS Candidate,
+    lc.USERID              AS EmpID,
+    CASE WHEN j.TITLEX LIKE '%Strike%' THEN 'Strike' ELSE 'Active' END AS StrikeStatus,
+    CASE WHEN p.CUSTOMINT19 IS NOT NULL THEN 1 ELSE 0 END             AS RateChange,
+    lc.ROLEX               AS ROLEX,
+    cu.NAMEX               AS Employee,
+    ei.EmpRole             AS EmpRole,
+
+    -- hierarchy names (strip the " (ID)" + default 'House')
+    COALESCE(
+      LEFT(eh.Manager, CHARINDEX(' (', eh.Manager) - 1),
+      'House'
+    ) AS ManagerName,
+    COALESCE(
+      LEFT(eh.Director, CHARINDEX(' (', eh.Director) - 1),
+      'House'
+    ) AS DirectorName,
+    COALESCE(
+      LEFT(eh.[Vice President], CHARINDEX(' (', eh.[Vice President]) - 1),
+      'House'
+    ) AS AVPName,
+
+    -- and their IDs
+    SUBSTRING(
+      eh.Manager,
+      CHARINDEX('(', eh.Manager) + 1,
+      CHARINDEX(')', eh.Manager) - CHARINDEX('(', eh.Manager) - 1
+    ) AS ManagerID,
+    SUBSTRING(
+      eh.Director,
+      CHARINDEX('(', eh.Director) + 1,
+      CHARINDEX(')', eh.Director) - CHARINDEX('(', eh.Director) - 1
+    ) AS DirectorID,
+    SUBSTRING(
+      eh.[Vice President],
+      CHARINDEX('(', eh.[Vice President]) + 1,
+      CHARINDEX(')', eh.[Vice President]) - CHARINDEX('(', eh.[Vice President]) - 1
+    ) AS AVPID,
+
+    p.CUSTOMTEXTBLOCK4     AS PlacementType,
+    j.TITLEX               AS PlacementTitle,
+    cc.NAMEX               AS Company,
+    ISNULL(pcr.ParentCompany,'Other') AS ParentCompany,
+    p.CUSTOMTEXT1          AS Division,
+    p.CUSTOMTEXT2          AS LOB,
+    CAST(p.DATEBEGIN AS DATE) AS DATEBEGIN,
+    DATEPART(WEEK,p.DATEBEGIN) AS DATEBEGINWeekNumber,
+    CAST(p.DATEEND AS DATE) AS DATEEND,
+    DATEPART(WEEK,p.DATEEND)   AS DATEENDWeekNumber,
+    p.STATUSX             AS PlacementStatus,
+    p.DATEADDED           AS Submitted
+
+  FROM bullhornsqlserver.dbo.PLACEMENT           AS p
+  JOIN LatestCommission                         AS lc ON p.ID         = lc.PlacementID
+  JOIN bullhornsqlserver.dbo.CANDIDATE          AS c  ON p.CANDIDATEID = c.ID
+  JOIN bullhornsqlserver.dbo.CORPORATEUSER      AS cu ON lc.USERID    = cu.ID
+  JOIN bullhornsqlserver.dbo.JOBORDER           AS j  ON p.JOBORDERID  = j.ID
+  JOIN bullhornsqlserver.dbo.CLIENTCORPORATION  AS cc ON j.CLIENTCORPORATIONID = cc.ID
+  LEFT JOIN Reporting.dbo.vwEmployeeInfo        AS ei ON lc.USERID    = ei.EmpID
+  LEFT JOIN Reporting.dbo.tblParentCompanyReference AS pcr ON cc.ID   = pcr.CompanyID
+
+  LEFT JOIN WorkdayReports.dbo.GetEmployeeHierarchy() AS eh
+    ON p.OwnerID = TRY_CAST(
+         SUBSTRING(
+           eh.EmployeeID,
+           CHARINDEX('-', eh.EmployeeID) + 1,
+           LEN(eh.EmployeeID) - CHARINDEX('-', eh.EmployeeID)
+         ) AS INT
+       )
+
+  WHERE
+    p.EMPLOYMENTTYPE IN ('Contract','Contract to Hire')
+    AND p.CUSTOMTEXTBLOCK4 IN ('New Assignment','Extension')
+    AND p.STATUS_FLAG = 'N'
+    AND YEAR(p.DATEEND) >= 2023
+    AND p.CANDIDATEID IS NOT NULL
+),
+
+-- 3) Status-history pivot
+ch AS (
+SELECT
+    pvt.PlacementID,
+    pvt.Approved,
+    pvt.Completed,
+    pvt.Deleted,
+    pvt.[Failed to Start],
+    pvt.[Backed Out],
+    pvt.Rejected,
+    pvt.Terminated,
+    pvt.[Re-Submitted],
+    CASE
+      WHEN pvt.Approved          = v.MaxDate THEN 'Approved'
+      WHEN pvt.Completed         = v.MaxDate THEN 'Completed'
+      WHEN pvt.Deleted           = v.MaxDate THEN 'Deleted'
+      WHEN pvt.[Failed to Start] = v.MaxDate THEN 'Failed to Start'
+      WHEN pvt.[Backed Out]      = v.MaxDate THEN 'Backed Out'
+      WHEN pvt.Rejected          = v.MaxDate THEN 'Rejected'
+      WHEN pvt.Terminated        = v.MaxDate THEN 'Terminated'
+      WHEN pvt.[Re-Submitted]    = v.MaxDate THEN 'Re-Submitted'
+    END                               AS MostRecentStatusEdit,
+    v.MaxDate                         AS MaxChangeDate
+  FROM (
+    SELECT
+      ph.TARGETENTITYID AS PlacementID,
+      ph.DATEADDED      AS ChangeDate,
+      CASE WHEN fc.NEWVALUE LIKE 'Back%' THEN 'Backed Out' ELSE fc.NEWVALUE END AS NewStatus
+    FROM bullhornsqlserver.dbo.PLACEMENTEDITHISTORY ph
+    JOIN bullhornsqlserver.dbo.PLACEMENTEDITHISTORYFIELDCHANGE fc
+      ON ph.ID = fc.EDITHISTORYID
+    WHERE fc.DISPLAY = 'Status'
+  ) AS raw
+  PIVOT (
+    MAX(ChangeDate) FOR NewStatus IN (
+      Approved,Completed,Deleted,
+      [Failed to Start],[Backed Out],
+      Rejected,Terminated,[Re-Submitted]
+    )
+  ) AS pvt
+  CROSS APPLY (
+    SELECT MAX(val) AS MaxDate
+    FROM (VALUES
+      (pvt.Approved),(pvt.Completed),(pvt.Deleted),
+      (pvt.[Failed to Start]),(pvt.[Backed Out]),
+      (pvt.Rejected),(pvt.Terminated),(pvt.[Re-Submitted])
+    ) AS x(val)
+  ) AS v
+),
+
+-- 4) Rate-change chain
+r AS ( 
+ SELECT * FROM Reporting.dbo.RateChangeRecoveryChain
+ ),
+
+-- 5) Combine + ranking
+pl AS (
+SELECT
+    ROW_NUMBER() OVER (
+      PARTITION BY x.PlacementID, x.ROLEX
+      ORDER BY r.RateChangeEndDate DESC
+    ) AS PlRank,
+    x.*,
+
+    -- LeakBeforeStart calculation
+    CASE
+      WHEN ch.Deleted < x.DATEBEGIN            THEN 1
+      WHEN ch.[Backed Out] < x.DATEBEGIN       THEN 1
+      WHEN ch.[Failed to Start] < x.DATEBEGIN  THEN 1
+      WHEN ch.Rejected < x.DATEBEGIN           THEN 1
+      WHEN ch.Terminated < x.DATEBEGIN         THEN 1
+      WHEN x.PlacementStatus = 'Failed to Start' THEN 1
+      WHEN ch.MostRecentStatusEdit = 'Failed to Start' THEN 1
+      ELSE 0
+    END                                        AS LeakBeforeStart,
+
+    ch.Approved, ch.Completed, ch.Deleted,
+    ch.[Backed Out], ch.[Failed to Start],
+    ch.Terminated, ch.Rejected, ch.[Re-Submitted],
+    ch.MostRecentStatusEdit, ch.MaxChangeDate,
+
+    r.RateChangePlacementID,
+    r.OriginalPlacementID,
+    r.RateChangeStartDate,
+    r.RateChangeEndDate,
+    r.RateChangePlacementStatus
+
+  FROM x
+  LEFT JOIN ch ON x.PlacementID = ch.PlacementID
+  LEFT JOIN r  ON x.PlacementID = r.OriginalPlacementID
+  WHERE x.PlacementRank = 1),
+
+-- 6) PBIX filters + wrapper columns
+final AS (
+SELECT
+    -- 1) week‐bucket
+    CASE
+      WHEN DATEPART(WEEKDAY, GETDATE()) > 2
+           AND DATEPART(WEEK, CAST(pl.Submitted AS DATE))
+               = DATEPART(WEEK, DATEADD(WEEK, -1, GETDATE()))
+        THEN 'LastWeek'
+      WHEN DATEPART(WEEKDAY, GETDATE()) > 2
+           AND CAST(pl.Submitted AS DATE)
+               = CAST(DATEADD(DAY, -(DATEPART(WEEKDAY, GETDATE())-1), GETDATE()) AS DATE)
+        THEN 'LastWeek'
+      ELSE 'ThisWeek'
+    END AS WeekFilter,
+
+    -- 2) yesterday‐flag
+    CASE
+      WHEN DATEPART(WEEKDAY, GETDATE()) = 2
+           AND DATEPART(WEEKDAY, CAST(pl.Submitted AS DATE)) IN (6,7,1)
+        THEN 1
+      WHEN CAST(pl.Submitted AS DATE) = CAST(DATEADD(DAY, -1, GETDATE()) AS DATE)
+        THEN 1
+      ELSE 0
+    END AS YesterdayPlacements,
+
+    -- 3) date‐min / date‐max labels
+    CASE
+      WHEN DATEPART(WEEKDAY, GETDATE()) = 2
+        THEN FORMAT(CAST(DATEADD(DAY, -3, GETDATE()) AS DATE), 'MM.dd')
+      ELSE FORMAT(CAST(DATEADD(DAY, -1, GETDATE()) AS DATE), 'MM.dd')
+    END AS DateMinimum,
+    FORMAT(CAST(DATEADD(DAY, -1, GETDATE()) AS DATE), 'MM.dd') AS DateMaximum,
+
+    -- 4) all of your pl.* columns, plus the DATEDIFF
+    pl.PlacementID,
+    pl.EMPLOYMENTTYPE,
+    pl.CandidateID,
+    pl.Candidate,
+    pl.EmpID,
+    pl.Employee     AS Recruiter,
+    pl.EmpRole,
+    pl.ManagerID,
+    pl.ManagerName,
+    pl.DirectorID,
+    pl.DirectorName,
+    pl.AVPID,
+    pl.AVPName,
+    pl.PlacementType,
+    pl.PlacementTitle,
+    pl.Company,
+    pl.ParentCompany,
+    pl.Division,
+    pl.LOB,
+    pl.PlacementStatus,
+    pl.Submitted    AS DATEADDED,
+    pl.Submitted    AS Submitted,      -- so we can filter on it below
+    pl.DATEBEGIN,
+    pl.DATEEND,
+    DATEDIFF(WEEK, pl.DATEBEGIN, pl.DATEEND) AS DurationWeeks,
+   -- CAST(DATEDIFF(DAY, pl.DATEBEGIN, pl.DATEEND) AS DECIMAL(9,2)) / 7.0 AS DurationWeeks,
+    pl.LeakBeforeStart,
+    pl.Approved,
+    pl.Completed,
+    pl.[Backed Out],
+    pl.Deleted,
+    pl.[Failed to Start],
+    pl.Terminated,
+    pl.Rejected,
+    pl.[Re-Submitted],
+    pl.MostRecentStatusEdit,
+    pl.MaxChangeDate
+  FROM pl
+  WHERE pl.PlRank = 1
+    AND pl.ROLEX = 'Recruiter'
+    AND pl.Submitted >= DATEADD(
+          DAY, 
+          -6,
+          CAST(DATEADD(DAY, -(DATEPART(WEEKDAY, GETDATE())-1), GETDATE()) AS DATE)
+        )
+    AND pl.Submitted <= GETDATE()
+    AND YEAR(pl.Submitted) = YEAR(GETDATE())
+    AND pl.LeakBeforeStart = 0
+    AND pl.DATEBEGIN <> pl.DATEEND
+    AND pl.RateChange = 0
+    AND pl.StrikeStatus = 'Active'
+    AND pl.PlacementStatus IN ('Approved','Submitted')
+	)
+
+-- 7) Your final result
+SELECT
+  WeekFilter,
+  YesterdayPlacements,
+  CASE WHEN DATEPART(WEEKDAY, GETDATE()) = 2
+       THEN CONCAT(DateMinimum,'-',DateMaximum)
+       ELSE DateMaximum
+  END AS Date2
+  ,PlacementID
+   , EMPLOYMENTTYPE
+   , CandidateID
+   , Candidate
+   , EmpID
+   , Recruiter
+   , EmpRole
+   , ManagerID
+   , ManagerName
+   , DirectorID
+   , DirectorName
+   , AVPID
+   , AVPName
+   , PlacementType
+   , PlacementTitle
+   , Company
+   , ParentCompany
+   , Division
+   , LOB
+   , PlacementStatus
+   , DATEADDED
+   , DATEBEGIN
+   , DATEEND
+   , DurationWeeks
+   , Submitted
+   , Approved
+   , Completed
+   , [Backed Out]
+   , Deleted
+   , [Failed to Start]
+   , Terminated
+   , Rejected
+   , [Re-Submitted]
+   , MostRecentStatusEdit
+   ,MaxChangeDate
+FROM final;

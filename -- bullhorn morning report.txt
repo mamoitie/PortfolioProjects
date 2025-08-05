@@ -1,0 +1,119 @@
+-- bullhorn morning report
+SELECT
+    x.WeekFilter,
+    x.YesterdayPlacements,
+    CASE  
+       WHEN DATEPART(WEEKDAY, GETDATE()) = 2 THEN CONCAT(x.DateMinimum, '-', x.DateMaximum)  
+       ELSE x.DateMaximum  
+   END AS Date2,
+    x.PlacementID,
+    x.EMPLOYMENTTYPE,
+    x.CandidateID,
+    x.Candidate,
+    x.EmpID,
+    x.Recruiter,
+    x.EmpRole,
+    x.ManagerID,
+    x.ManagerName,
+    x.DirectorID,
+    x.DirectorName,
+    x.AVPID,
+    x.AVPName,
+    x.PlacementType,
+    x.PlacementTitle,
+    x.Company,
+    ADDRESSSTATE,
+    x.ParentCompany,
+    x.LOB,
+    x.PlacementStatus,
+    x.DATEADDED,
+    x.DATEBEGIN,
+    x.DATEEND,
+    x.DurationWeeks,
+    x.Submitted,
+    x.Approved,
+    x.Completed,
+    x.Deleted,
+    x.[Failed to Start],
+    x.Terminated,
+    x.MostRecentStatusEdit,
+    x.MaxChangeDate
+FROM (
+   SELECT
+        DISTINCT
+        CASE  
+           WHEN DATEPART(WEEKDAY, GETDATE()) > 2
+            AND DATEPART(WEEK, recruiter_sales.DATEADDED) = DATEPART(WEEK, DATEADD(WEEK, -1, GETDATE()))  
+           THEN 'LastWeek'  
+           WHEN DATEPART(WEEKDAY, GETDATE()) > 2
+            AND recruiter_sales.DATEADDED = TRY_CAST(DATEADD(dd, -(DATEPART(WEEKDAY, GETDATE())-1),  
+                                     DATEADD(dd, DATEDIFF(dd, 0, GETDATE()), 0)) AS DATE)  
+           THEN 'LastWeek'  
+           ELSE 'ThisWeek'  
+       END AS WeekFilter,
+ 
+        CASE  
+           WHEN DATEPART(WEEKDAY, GETDATE()) = 2
+            AND DATEPART(WEEKDAY, recruiter_sales.DATEADDED) IN (6, 7, 1) THEN 1  
+           WHEN recruiter_sales.DATEADDED = TRY_CAST(DATEADD(DAY, -1, GETDATE()) AS DATE) THEN 1  
+           ELSE 0  
+       END AS YesterdayPlacements,
+ 
+        CASE  
+           WHEN DATEPART(WEEKDAY, GETDATE()) = 2  
+           THEN FORMAT(TRY_CAST(DATEADD(DAY, -3, GETDATE()) AS DATE), 'MM.dd')  
+           ELSE FORMAT(TRY_CAST(DATEADD(DAY, -1, GETDATE()) AS DATE), 'MM.dd')  
+       END AS DateMinimum,
+ 
+        FORMAT(TRY_CAST(DATEADD(DAY, -1, GETDATE()) AS DATE), 'MM.dd') AS DateMaximum,
+ 
+        PlacementID,
+        RateChange,
+        StrikeStatus,
+        LeakBeforeStart,
+        EMPLOYMENTTYPE,
+        CandidateID,
+        Candidate,
+        EmpID,
+        Employee   AS Recruiter,
+        EmpRole,
+        ManagerID,
+        ManagerName,
+        DirectorID,
+        DirectorName,
+        AVPID,
+        AVPName,
+        PlacementType,
+        PlacementTitle,
+        Company,
+        ADDRESSSTATE,
+        ParentCompany,
+        LOB,
+        PlacementStatus,
+        recruiter_sales.DATEADDED,
+        DATEBEGIN,
+        DATEEND,
+        DATEDIFF(WEEK, DATEBEGIN, DATEEND) AS DurationWeeks,
+        Submitted,
+        Approved,
+        Completed,
+        Deleted,
+        [Failed to Start],
+        Terminated,
+        MostRecentStatusEdit,
+        MaxChangeDate
+    FROM Reporting.dbo.RecruiterAndSalesPlacementsWithHistory  as recruiter_sales
+        INNER join [Reporting].[dbo].[vwClientCorporation] client on recruiter_sales.Company = client.NAMEX
+    WHERE ROLEX = 'Recruiter'
+        AND recruiter_sales.DATEADDED >= DATEADD(DAY, -6, TRY_CAST(DATEADD(dd, -(DATEPART(WEEKDAY, GETDATE())-1),  
+                                           DATEADD(dd, DATEDIFF(dd, 0, GETDATE()), 0)) AS DATE))
+        AND recruiter_sales.DATEADDED <= GETDATE()
+        AND YEAR(recruiter_sales.DATEADDED) = YEAR(GETDATE())
+        AND LeakBeforeStart = 0
+        AND DATEBEGIN <> DATEEND
+        AND RateChange = 0
+        AND StrikeStatus = 'Active'
+        AND PlacementStatus IN ('Approved', 'Submitted')
+        AND ADDRESSSTATE IS NOT NULL
+) x
+ORDER BY x.Submitted DESC;
